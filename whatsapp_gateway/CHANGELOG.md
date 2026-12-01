@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
 - **Fix:** since 1 Dec 2026 WhatsApp rejects every connection and login with status 405 when the client reports an outdated WhatsApp Web version, and the version Baileys reports is already behind (Baileys issue #2943). The gateway now reads the live client revision from web.whatsapp.com first, then falls back to Baileys' stored version, then the last version that worked, then a built-in constant (raised to 2.3000.1056722174). A 405 makes the next reconnect fetch the version again instead of reusing the 6-hour cache. The log line "Using WA Web version" shows which version was used and where it came from.
 
