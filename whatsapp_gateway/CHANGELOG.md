@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fix:** since 1 Dec 2026 WhatsApp rejects every connection and login with status 405 when the client reports an outdated WhatsApp Web version, and the version Baileys reports is already behind (Baileys issue #2943). The gateway now reads the live client revision from web.whatsapp.com first, then falls back to Baileys' stored version, then the last version that worked, then a built-in constant (raised to 2.3000.1056722174). A 405 makes the next reconnect fetch the version again instead of reusing the 6-hour cache. The log line "Using WA Web version" shows which version was used and where it came from.
+
 ## 0.1.2
 
 - **Fix:** Baileys warned at startup that disabling all history sync prevents it from learning phone-number/LID mappings, which can make the session unstable. The gateway now allows only the small `INITIAL_BOOTSTRAP`, `PUSH_NAME` and `NON_BLOCKING_DATA` syncs. Bulk message history (`FULL`, `RECENT`, `ON_DEMAND`) and status sync stay off, and nothing from any sync is stored.

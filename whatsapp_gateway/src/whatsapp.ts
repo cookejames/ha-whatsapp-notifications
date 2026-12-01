@@ -4,6 +4,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   proto,
   useMultiFileAuthState,
   type AnyMessageContent,
@@ -27,12 +28,28 @@ import { GroupCache, stripDevice } from "./groups.js";
 import { maskJid } from "./logger.js";
 
 /**
- * WhatsApp rejects stale client versions with HTTP 428, so we normally ask
- * Baileys for the current WA Web version. This is only used when that lookup
- * fails (offline, GitHub unreachable). It is the version bundled with the pinned
- * Baileys release and must be revisited whenever the Baileys pin is bumped.
+ * WhatsApp rejects stale client versions (405 since Dec 2026, 428 before), so
+ * we ask web.whatsapp.com for the live client revision first, then Baileys'
+ * stored number. This is only used when both lookups fail and no version has
+ * been fetched yet. Revisit it whenever the Baileys pin is bumped.
  */
-export const FALLBACK_WA_VERSION: WAVersion = [2, 3000, 1043857760];
+export const FALLBACK_WA_VERSION: WAVersion = [2, 3000, 1056722174];
+
+export type VersionLookup = () => Promise<{ version: WAVersion; isLatest?: boolean; error?: unknown }>;
+export interface VersionSource {
+  name: string;
+  fetch: VersionLookup;
+}
+
+/**
+ * Where to look up the WA Web version, in order. Baileys' own number lags the
+ * live client and is rejected with 405 (Baileys issue #2943), so the live
+ * service-worker revision comes first.
+ */
+export const DEFAULT_VERSION_SOURCES: VersionSource[] = [
+  { name: "web.whatsapp.com", fetch: () => fetchLatestWaWebVersion() },
+  { name: "baileys", fetch: () => fetchLatestBaileysVersion() },
+];
 
 export const VERSION_CACHE_MS = 6 * 60 * 60 * 1000;
 export const PAIRING_DELAY_MS = 3_000;
@@ -41,6 +58,7 @@ export const CONFLICT_RETRY_MS = 30_000;
 const STATUS_CONNECTION_CLOSED = DisconnectReason.connectionClosed; // 428
 const STATUS_LOGGED_OUT = DisconnectReason.loggedOut; // 401
 const STATUS_REPLACED = DisconnectReason.connectionReplaced; // 440
+const STATUS_VERSION_REJECTED = 405;
 
 /** The subset of a Baileys socket this client relies on. Tests provide a fake. */
 export interface SocketLike {
@@ -109,7 +127,7 @@ export interface BaileysClientOptions {
   /** Test seams. */
   deps?: {
     loadAuth?: (dir: string) => Promise<{ state: AuthenticationState; saveCreds: () => Promise<void> }>;
-    fetchVersion?: () => Promise<{ version: WAVersion; error?: unknown }>;
+    versionSources?: VersionSource[];
     now?: () => number;
     random?: () => number;
     groups?: GroupCache;
@@ -132,7 +150,10 @@ function statusCodeOf(err: unknown): number | undefined {
 }
 
 function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof Error) return err.message;
+  // Baileys' version lookups can report errors as plain `{ message }` objects.
+  const m = (err as { message?: unknown } | null | undefined)?.message;
+  return typeof m === "string" ? m : String(err);
 }
 
 export class BaileysClient implements WhatsAppClient {
@@ -141,7 +162,7 @@ export class BaileysClient implements WhatsAppClient {
   private readonly logger: Logger;
   private readonly socketFactory: SocketFactory;
   private readonly loadAuth: NonNullable<NonNullable<BaileysClientOptions["deps"]>["loadAuth"]>;
-  private readonly fetchVersion: NonNullable<NonNullable<BaileysClientOptions["deps"]>["fetchVersion"]>;
+  private readonly versionSources: VersionSource[];
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly cache: GroupCache;
@@ -155,7 +176,7 @@ export class BaileysClient implements WhatsAppClient {
   private attempt = 0;
   private conflictRetried = false;
   private running = false;
-  private cachedVersion: { version: WAVersion; at: number } | undefined;
+  private cachedVersion: { version: WAVersion; at: number; source: string } | undefined;
 
   constructor(opts: BaileysClientOptions) {
     this.dataDir = opts.dataDir;
@@ -163,7 +184,7 @@ export class BaileysClient implements WhatsAppClient {
     this.logger = opts.logger;
     this.socketFactory = opts.socketFactory ?? defaultSocketFactory;
     this.loadAuth = opts.deps?.loadAuth ?? ((dir) => useMultiFileAuthState(dir));
-    this.fetchVersion = opts.deps?.fetchVersion ?? (() => fetchLatestBaileysVersion());
+    this.versionSources = opts.deps?.versionSources ?? DEFAULT_VERSION_SOURCES;
     this.now = opts.deps?.now ?? (() => Date.now());
     this.random = opts.deps?.random ?? Math.random;
     this.cache =
@@ -320,16 +341,27 @@ export class BaileysClient implements WhatsAppClient {
   private async getVersion(): Promise<WAVersion> {
     const cached = this.cachedVersion;
     if (cached && this.now() - cached.at < VERSION_CACHE_MS) return cached.version;
-    try {
-      const res = await this.fetchVersion();
-      if (!res.error) {
-        this.cachedVersion = { version: res.version, at: this.now() };
-        return res.version;
+    for (const source of this.versionSources) {
+      try {
+        const res = await source.fetch();
+        const valid = Array.isArray(res.version) && res.version.length === 3;
+        if (!res.error && res.isLatest !== false && valid) {
+          this.cachedVersion = { version: res.version, at: this.now(), source: source.name };
+          this.logger.info({ version: res.version.join("."), source: source.name }, "Using WA Web version");
+          return res.version;
+        }
+        const err = res.error ? messageOf(res.error) : "not reported as latest";
+        this.logger.warn({ source: source.name, err }, "WA version lookup failed");
+      } catch (err) {
+        this.logger.warn({ source: source.name, err: messageOf(err) }, "WA version lookup failed");
       }
-      this.logger.warn({ err: messageOf(res.error) }, "WA version lookup failed; using fallback");
-    } catch (err) {
-      this.logger.warn({ err: messageOf(err) }, "WA version lookup failed; using fallback");
     }
+    if (cached) {
+      const source = `${cached.source} (last good)`;
+      this.logger.warn({ version: cached.version.join("."), source }, "Using WA Web version");
+      return cached.version;
+    }
+    this.logger.warn({ version: FALLBACK_WA_VERSION.join("."), source: "fallback" }, "Using WA Web version");
     return FALLBACK_WA_VERSION;
   }
 
@@ -443,6 +475,11 @@ export class BaileysClient implements WhatsAppClient {
     this.disposeSocket(session.sock);
     const lastError = error ? messageOf(error) : undefined;
     this.logger.info({ code }, "WhatsApp connection closed");
+    if (code === STATUS_VERSION_REJECTED && this.cachedVersion) {
+      // WhatsApp rejected our client version: look it up again on reconnect
+      // rather than reusing the cached one (it stays as the last-good fallback).
+      this.cachedVersion.at = Number.NEGATIVE_INFINITY;
+    }
 
     if (code === STATUS_LOGGED_OUT) {
       this.setState("logged_out", lastError ? { lastError } : {});

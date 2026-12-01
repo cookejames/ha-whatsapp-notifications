@@ -10,6 +10,7 @@ import { GroupCache } from "../src/groups.js";
 import {
   BaileysClient,
   buildSocketConfig,
+  DEFAULT_VERSION_SOURCES,
   FALLBACK_WA_VERSION,
   type SocketFactory,
   type SocketLike,
@@ -102,7 +103,7 @@ function harness(
     socketFactory: factory,
     deps: {
       loadAuth: async () => ({ state: { creds: {}, keys: {} } as unknown as AuthenticationState, saveCreds }),
-      fetchVersion,
+      versionSources: [{ name: "test", fetch: fetchVersion }],
       random: opts.random ?? (() => 0.5),
       groups,
     },
@@ -198,6 +199,60 @@ describe("socket options and WA version", () => {
     await vi.advanceTimersByTimeAsync(4_000);
     expect(h.last().params.version).toEqual([2, 3000, 1]);
   });
+
+  it("falls back to the last good version when lookups fail after the cache expires", async () => {
+    const h = harness({ registered: true });
+    await h.client.start();
+    await vi.advanceTimersByTimeAsync(7 * 3600_000);
+    h.fetchVersion.mockResolvedValueOnce({ version: [9, 9, 9], isLatest: false, error: { message: "offline" } });
+    h.last().close(500);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.fetchVersion).toHaveBeenCalledTimes(2);
+    expect(h.last().params.version).toEqual([2, 3000, 1]);
+  });
+
+  it("looks the version up again after a 405 instead of reusing the cache", async () => {
+    const h = harness({ registered: true });
+    await h.client.start();
+    h.fetchVersion.mockResolvedValueOnce({ version: [2, 3000, 2] });
+    h.last().close(405);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.fetchVersion).toHaveBeenCalledTimes(2);
+    expect(h.last().params.version).toEqual([2, 3000, 2]);
+  });
+
+  it("tries version sources in order and skips results that are not the latest", async () => {
+    const sockets: FakeSocket[] = [];
+    const web = vi.fn(async () => ({ version: [2, 3000, 1] as WAVersion, isLatest: false, error: { message: "no rev" } }));
+    const stored = vi.fn(async () => ({ version: [2, 3000, 7] as WAVersion, isLatest: true }));
+    const client = new BaileysClient({
+      dataDir: "/nonexistent-data-dir",
+      logger: silent,
+      socketFactory: (p) => {
+        const s = new FakeSocket(p, true);
+        sockets.push(s);
+        return s;
+      },
+      deps: {
+        loadAuth: async () => ({ state: { creds: {}, keys: {} } as unknown as AuthenticationState, saveCreds: async () => undefined }),
+        versionSources: [
+          { name: "web", fetch: web },
+          { name: "stored", fetch: stored },
+        ],
+        random: () => 0.5,
+        groups: new GroupCache(),
+      },
+    });
+    await client.start();
+    expect(web).toHaveBeenCalledTimes(1);
+    expect(stored).toHaveBeenCalledTimes(1);
+    expect(sockets[0]?.params.version).toEqual([2, 3000, 7]);
+    await client.stop();
+  });
+
+  it("uses the live web.whatsapp.com revision ahead of Baileys' stored number by default", () => {
+    expect(DEFAULT_VERSION_SOURCES.map((s) => s.name)).toEqual(["web.whatsapp.com", "baileys"]);
+  });
 });
 
 describe("connection lifecycle", () => {
@@ -270,7 +325,7 @@ describe("connection lifecycle", () => {
       },
       deps: {
         loadAuth: async () => ({ state: {} as AuthenticationState, saveCreds: async () => undefined }),
-        fetchVersion: async () => ({ version: [1, 1, 1] }),
+        versionSources: [{ name: "test", fetch: async () => ({ version: [1, 1, 1] }) }],
         random: () => 0.5,
         groups: new GroupCache(),
       },
